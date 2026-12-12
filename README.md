@@ -122,8 +122,10 @@ Keep `--out` outside the source `OEBPS` tree and separate from `opf.xml`,
 The output must be outside `BUILD` and must not depend on entries within it,
 including directory or file symlinks that lead out of the build tree and
 external aliases that traverse those links. Overlapping paths are rejected
-before the build directory is cleared. Missing-member reports remain
-informational; readback is not exhaustive EPUB validation.
+before the build directory is cleared. Empty spines are rejected. Before
+publication the builder checks the exact ZIP inventory, the first uncompressed
+`mimetype` entry and each member's bytes against staging. This catches missing,
+extra, duplicate or corrupt entries, but is not a full EPUB conformance check.
 
 Every declared OPF spine `itemref` must have an `idref` that resolves to a
 manifest item with an href and media type. Missing/empty or unresolved idrefs

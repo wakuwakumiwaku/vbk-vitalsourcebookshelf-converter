@@ -203,6 +203,33 @@ def write_navigation(directory, spine, ncx_path, language):
     return path.name
 
 
+def verify_archive(path, expected):
+    """Check the closed ZIP against the intended members before replacing a book."""
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        actual = set(names)
+        if actual != expected or len(actual) != len(names):
+            raise zipfile.BadZipFile(
+                f"EPUB inventory mismatch: missing={sorted(expected - actual)}, "
+                f"extra={sorted(actual - expected)}, duplicates={len(names) - len(actual)}"
+            )
+        first = archive.infolist()[0]
+        if (first.filename != "mimetype" or first.compress_type != zipfile.ZIP_STORED
+                or archive.read("mimetype") != b"application/epub+zip"):
+            raise zipfile.BadZipFile("Invalid EPUB mimetype entry")
+        # Streaming readback checks CRCs as well as content. A valid CRC alone
+        # cannot detect a truncated or substituted file passed to the writer.
+        for name in names:
+            with archive.open(name) as member, (Path(BUILD) / name).open("rb") as source:
+                while chunk := source.read(1024 * 1024):
+                    if member.read(len(chunk)) != chunk:
+                        raise zipfile.BadZipFile(f"EPUB content mismatch: {name}")
+                if member.read(1):
+                    raise zipfile.BadZipFile(f"EPUB content mismatch: {name}")
+        print("entries:", len(names))
+        print("missing shipped files in zip:", len(expected - actual))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=EPUB_OUT)
@@ -235,6 +262,8 @@ def main():
     # A partial capture must not become a successful-looking, truncated EPUB.
     # Admit every source before clearing the previous build tree.
     manifest, spine = parse_opf(os.path.join(OUT_ROOT, "opf.xml"))
+    if not spine:
+        raise ValueError("Empty OPF spine: no chapters to package")
     captures = [(item, str(package_path(OEBPS, item["href"]))) for item in spine]
     missing = [item["href"] for item, source in captures if not os.path.isfile(source)]
     if missing:
@@ -246,7 +275,8 @@ def main():
     ):
         raise ValueError("EPUB output must not alias a source file.")
 
-    shutil.rmtree(BUILD, ignore_errors=True)
+    if os.path.lexists(BUILD):
+        shutil.rmtree(BUILD)  # A failed cleanup must not mix books in staging.
     os.makedirs(os.path.join(BUILD, "META-INF"), exist_ok=True)
     os.makedirs(os.path.join(BUILD, "OEBPS"), exist_ok=True)
 
@@ -289,13 +319,13 @@ def main():
         f.write("application/epub+zip")
 
     # 4. build content.opf with a manifest of all files we actually ship
-    shipped = []
-    for root, _, files in os.walk(os.path.join(BUILD, "OEBPS")):
-        for fn in files:
-            full = os.path.join(root, fn)
-            rel = os.path.relpath(full, os.path.join(BUILD, "OEBPS"))
-            shipped.append(rel.replace(os.sep, "/"))
-    shipped.sort()
+    shipped = sorted(
+        {package_relative_path(item["href"]).as_posix() for item in spine}
+        | {Path(os.path.relpath(asset, OEBPS)).as_posix() for asset in assets}
+    )
+    reserved = {"content.opf", "toc.ncx"}.intersection(shipped)
+    if reserved:
+        raise ValueError(f"Captured files use reserved EPUB paths: {sorted(reserved)}")
 
     # Manifest media types are authoritative; URI extensions need not identify content.
     declared_types = {
@@ -367,33 +397,14 @@ def main():
     # The private directory is on the same filesystem for atomic replacement.
     with tempfile.TemporaryDirectory(prefix=".epub-", dir=destination.parent) as staging:
         staged_output = os.path.join(staging, "book.epub")
+        expected = {"mimetype", "META-INF/container.xml", "OEBPS/content.opf",
+                    f"OEBPS/{ncx_rel}", f"OEBPS/{nav_rel}"}
+        expected.update(f"OEBPS/{rel}" for rel in shipped)
         with zipfile.ZipFile(staged_output, "w") as z:
-            z.write(os.path.join(BUILD, "mimetype"), "mimetype", compress_type=zipfile.ZIP_STORED)
-            for root, _, files in os.walk(BUILD):
-                for fn in files:
-                    full = os.path.join(root, fn)
-                    rel = os.path.relpath(full, BUILD)
-                    if rel == "mimetype":
-                        continue
-                    z.write(full, rel, compress_type=zipfile.ZIP_DEFLATED)
-
-        # Verification uses the unpublished archive; readback errors leave the
-        # previous output intact, just like write or replacement errors.
-        with zipfile.ZipFile(staged_output) as z:
-            names = z.namelist()
-            print("entries:", len(names))
-            print("mimetype first:", names[0] == "mimetype")
-            mi = z.read("mimetype")
-            print("mimetype content:", mi)
-            missing = []
-            # OPF-relative filenames live under OEBPS in the archive. Include
-            # files generated after the shipped-file inventory as well.
-            for rel in [*shipped, ncx_rel, nav_rel, "content.opf"]:
-                if f"OEBPS/{rel}" not in names:
-                    missing.append(rel)
-            print("missing shipped files in zip:", len(missing))
-            for mref in missing[:10]:
-                print("  ", mref)
+            z.write(Path(BUILD) / "mimetype", "mimetype", compress_type=zipfile.ZIP_STORED)
+            for name in sorted(expected - {"mimetype"}):
+                z.write(Path(BUILD) / name, name, compress_type=zipfile.ZIP_DEFLATED)
+        verify_archive(staged_output, expected)
         os.replace(staged_output, out_path)
     print(f"\nWROTE {args.out}")
 
