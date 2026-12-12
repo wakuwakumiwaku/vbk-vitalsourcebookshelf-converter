@@ -108,15 +108,24 @@ Produces `Neuroanatomie_9._Auflage_Trepel_offline.epub` (or whatever you
 set as `EPUB_OUT`). Open it in any EPUB reader — Calibre, KOReader, Apple
 Books, Tolino, the VitalSource Bookshelf app itself, etc.
 
+Library metadata comes from the source OPF, including its primary identifier,
+creators, title, language, date and publisher. Missing titles and languages
+fall back to `Untitled` and `und`. Without a source identifier the builder
+uses a digest of the OPF and sanitized chapters, not a sample book's ISBN.
+
 Archive writing is staged beside the destination. Only a completed archive
 replaces the output, using an atomic rename after ZIP close and readback.
 Write, readback or replacement errors leave an existing EPUB untouched and
 remove the temporary archive. A failed first build leaves no partial output.
+Keep `--out` outside the source `OEBPS` tree and separate from `opf.xml`,
+`ncx.xml` and captured chapters. Aliases of those inputs are rejected too.
 The output must be outside `BUILD` and must not depend on entries within it,
 including directory or file symlinks that lead out of the build tree and
 external aliases that traverse those links. Overlapping paths are rejected
-before the build directory is cleared. Missing-member reports remain
-informational; readback is not exhaustive EPUB validation.
+before the build directory is cleared. Empty spines are rejected. Before
+publication the builder checks the exact ZIP inventory, the first uncompressed
+`mimetype` entry and each member's bytes against staging. This catches missing,
+extra, duplicate or corrupt entries, but is not a full EPUB conformance check.
 
 Every declared OPF spine `itemref` must have an `idref` that resolves to a
 manifest item with an href and media type. Missing/empty or unresolved idrefs
@@ -183,8 +192,10 @@ Two things to know if something looks off:
   a raw capture, this is why you get a single page with that message.
 - Empty divs with `id` or `xml:id` are preserved during cleanup, even without
   visible content: chapter links and NCX entries may target those fragments.
-- The publisher's `toc.ncx` is reused as-is, so the EPUB's table of contents
-  matches the book.
+- EPUB 3 readers get a navigation document built from local NCX entries,
+  including nested sections and fragment links. If none point to captured
+  chapters, the contents list uses filenames in spine order. The publisher's
+  `toc.ncx` remains available to older readers.
 - All scripts are resumable and skip work that is already done, so
   interrupted runs can simply be restarted.
 

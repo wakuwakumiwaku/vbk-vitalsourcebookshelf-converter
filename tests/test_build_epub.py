@@ -494,6 +494,50 @@ class BuildEpubTests(unittest.TestCase):
                 self.assertEqual(cleaned.findtext(".//p"), "Keep chapter text")
             self.assertIn("assets copied: 0\n", output)
 
+    def test_assets_follow_clean_markup_not_comments_or_removed_scripts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            assets = root / "source/OEBPS/assets"
+            assets.mkdir(parents=True)
+            keep = {"book.css", "fig & legend.png", "icon.svg", "cover.jpg"}
+            omit = {"comment.png", "reader.js", "unrelated.png"}
+            for name in keep | omit:
+                (assets / name).write_bytes(name.encode())
+            html = """<html><head><link href = '../assets/book.css' />
+                <script src="../assets/reader.js"></script></head><body>
+                <!-- <img src="../assets/comment.png"/> -->
+                <img SRC = '../assets/fig%20&amp;%20legend.png' data-src="../assets/unrelated.png"/>
+                <svg><use xlink:href='../assets/icon.svg#mark'/></svg>
+                <video poster='../assets/cover.jpg'></video></body></html>"""
+            target, _ = self._build_synthetic_epub(
+                root, [("text/a.xhtml", "text/a.xhtml")], {"text/a.xhtml": html}
+            )
+            with zipfile.ZipFile(target) as archive:
+                self.assertTrue({"OEBPS/assets/" + name for name in keep} <= set(archive.namelist()))
+                for name in keep:
+                    self.assertEqual(archive.read("OEBPS/assets/" + name), name.encode())
+                for name in omit:
+                    self.assertNotIn("OEBPS/assets/" + name, archive.namelist())
+
+    def test_asset_links_cannot_include_files_outside_the_capture(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            package = root / "source/OEBPS"
+            package.mkdir(parents=True)
+            private = root / "outside.png"
+            private.write_bytes(b"not a book resource")
+            (package / "image.png").symlink_to(private)
+            (package / "images").symlink_to(root, target_is_directory=True)
+            (package / "real.png").write_bytes(b"book image")
+            (package / "alias.png").symlink_to("real.png")
+            html = ('<html><body><img src="image.png"/><img src="images/outside.png"/>'
+                    '<img src="alias.png"/></body></html>')
+            target, _ = self._build_synthetic_epub(root, [("a.xhtml", "a.xhtml")], {"a.xhtml": html})
+            with zipfile.ZipFile(target) as archive:
+                self.assertNotIn("OEBPS/image.png", archive.namelist())
+                self.assertNotIn("OEBPS/images/outside.png", archive.namelist())
+                self.assertEqual(archive.read("OEBPS/alias.png"), b"book image")
+
     def test_ignores_nonlocal_and_pathless_asset_references(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -558,7 +602,7 @@ class BuildEpubTests(unittest.TestCase):
                     manifest, spine = parse_opf(io.BytesIO(opf))
                     self.assertEqual(
                         {item[0] for item in manifest.values()},
-                        {href, "a-first.xhtml", "toc.ncx"},
+                        {href, "a-first.xhtml", "toc.ncx", "nav.xhtml"},
                     )
                     self.assertEqual([item["href"] for item in spine], [href, "a-first.xhtml"])
                     self.assertEqual(
@@ -580,22 +624,54 @@ class BuildEpubTests(unittest.TestCase):
                 self.assertIn("OEBPS/content.opf", epub.namelist())
             self.assertIn("missing shipped files in zip: 0\n", output)
 
-    def test_verification_detects_omitted_archive_members(self):
+    def test_verification_rejects_omitted_archive_members_before_publication(self):
         original_write = zipfile.ZipFile.write
-        for omitted in ("xhtml/chapter.xhtml", "toc.ncx", "content.opf"):
+        for omitted in ("OEBPS/xhtml/chapter.xhtml", "OEBPS/toc.ncx", "OEBPS/content.opf",
+                        "OEBPS/nav.xhtml", "META-INF/container.xml", "mimetype"):
             with self.subTest(omitted=omitted), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                target, previous = self._previous_epub(root)
+
                 def write_except(archive, filename, arcname, **kwargs):
-                    if Path(arcname).as_posix() != f"OEBPS/{omitted}":
+                    if Path(arcname).as_posix() != omitted:
                         return original_write(archive, filename, arcname, **kwargs)
 
-                # Omit a real member on write, not merely from the verification listing.
                 with mock.patch.object(zipfile.ZipFile, "write", new=write_except):
-                    epub_out, output = self._build_synthetic_epub(
-                        Path(temp_dir), [("xhtml/chapter.xhtml", "xhtml/chapter.xhtml")]
-                    )
-                with zipfile.ZipFile(epub_out) as epub:
-                    self.assertNotIn(f"OEBPS/{omitted}", epub.namelist())
-                self.assertIn(f"missing shipped files in zip: 1\n   {omitted}\n", output)
+                    with self.assertRaises(zipfile.BadZipFile) as error:
+                        self._build_synthetic_epub(root, [("xhtml/chapter.xhtml", "xhtml/chapter.xhtml")])
+                self.assertIn(omitted, str(error.exception))
+                self.assertEqual(target.read_bytes(), previous)
+                self.assertEqual(list(root.glob(".epub-*")), [])
+
+    def test_first_build_rejects_wrong_bytes_even_with_a_valid_crc(self):
+        original_write = zipfile.ZipFile.write
+        for defect in ("chapter", "compressed-mimetype", "extra-member"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+
+                def broken_write(archive, filename, arcname, **kwargs):
+                    if Path(arcname).as_posix() == "OEBPS/a.xhtml" and defect == "chapter":
+                        return archive.writestr("OEBPS/a.xhtml", b"wrong chapter")
+                    if arcname == "mimetype" and defect == "compressed-mimetype":
+                        kwargs["compress_type"] = zipfile.ZIP_DEFLATED
+                    original_write(archive, filename, arcname, **kwargs)
+                    if arcname == "mimetype" and defect == "extra-member":
+                        archive.writestr("stale.txt", b"unlisted")
+
+                with mock.patch.object(zipfile.ZipFile, "write", new=broken_write):
+                    with self.assertRaises(zipfile.BadZipFile):
+                        self._build_synthetic_epub(root, [("a.xhtml", "a.xhtml")])
+                self.assertFalse((root / "book.epub").exists())
+                self.assertEqual(list(root.glob(".epub-*")), [])
+
+    def test_empty_or_reserved_spine_cannot_replace_a_complete_book(self):
+        for chapters in ([], [("content.opf", "content.opf")], [("toc.ncx", "toc.ncx")]):
+            with self.subTest(chapters=chapters), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                target, previous = self._previous_epub(root)
+                with self.assertRaisesRegex(ValueError, "spine|reserved"):
+                    self._build_synthetic_epub(root, chapters)
+                self.assertEqual(target.read_bytes(), previous)
 
     def test_preserves_nested_spine_paths_with_duplicate_basenames(self):
         with tempfile.TemporaryDirectory() as temp_dir:

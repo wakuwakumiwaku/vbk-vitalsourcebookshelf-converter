@@ -14,12 +14,17 @@ def _child(parent, name):
     return next((element for element in parent if _local_name(element) == name), None)
 
 
+_BOOK_FIELDS = {"identifier", "title", "creator", "language", "publisher", "date"}
+
+
 class _RenderedPackageParser(HTMLParser):
     """Recover OPF structure from a browser-serialized HTML document."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.package = None
+        self.metadata = None
+        self.field = None
         self.manifest = None
         self.spine = None
         self.in_package = False
@@ -28,12 +33,16 @@ class _RenderedPackageParser(HTMLParser):
         name = tag.rpartition(":")[2]
         attributes = {key: value for key, value in attrs if value is not None}
         if name == "package" and self.package is None:
-            self.package = ET.Element("package")
+            self.package = ET.Element("package", attributes)
             self.in_package = True
             return
         if not self.in_package or self.package is None:
             return
-        if name == "manifest":
+        if name == "metadata":
+            self.metadata = ET.SubElement(self.package, "metadata")
+        elif self.metadata is not None and name in _BOOK_FIELDS:
+            self.field = ET.SubElement(self.metadata, name, attributes)
+        elif name == "manifest":
             self.manifest = ET.SubElement(self.package, "manifest")
         elif name == "spine":
             self.spine = ET.SubElement(self.package, "spine")
@@ -42,9 +51,17 @@ class _RenderedPackageParser(HTMLParser):
         elif name == "itemref" and self.spine is not None:
             ET.SubElement(self.spine, "itemref", attributes)
 
+    def handle_data(self, data):
+        if self.field is not None:
+            self.field.text = (self.field.text or "") + data
+
     def handle_endtag(self, tag):
         name = tag.rpartition(":")[2]
-        if name == "manifest":
+        if name == "metadata":
+            self.metadata = self.field = None
+        elif self.field is not None and name == self.field.tag:
+            self.field = None
+        elif name == "manifest":
             self.manifest = None
         elif name == "spine":
             self.spine = None
@@ -73,6 +90,26 @@ def _package_root(path):
     if package is None:
         raise ValueError(f"no OPF package element found in {path}")
     return package
+
+
+def book_metadata(path):
+    """Read bibliographic text only, putting the designated identifier first."""
+    package = _package_root(path)
+    metadata = _child(package, "metadata")
+    fields = {}
+    if metadata is not None:
+        primary = package.get("unique-identifier")
+        for element in metadata:
+            name = _local_name(element)
+            value = "".join(element.itertext()).strip()
+            if name not in _BOOK_FIELDS or not value:
+                continue
+            values = fields.setdefault(name, [])
+            if name == "identifier" and primary and element.get("id") == primary:
+                values.insert(0, value)
+            else:
+                values.append(value)
+    return fields
 
 
 def _validate_href(href):
