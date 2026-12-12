@@ -190,8 +190,10 @@ Two things to know if something looks off:
   a raw capture, this is why you get a single page with that message.
 - Empty divs with `id` or `xml:id` are preserved during cleanup, even without
   visible content: chapter links and NCX entries may target those fragments.
-- The publisher's `toc.ncx` is reused as-is, so the EPUB's table of contents
-  matches the book.
+- EPUB 3 readers get a navigation document built from local NCX entries,
+  including nested sections and fragment links. If none point to captured
+  chapters, the contents list uses filenames in spine order. The publisher's
+  `toc.ncx` remains available to older readers.
 - All scripts are resumable and skip work that is already done, so
   interrupted runs can simply be restarted.
 

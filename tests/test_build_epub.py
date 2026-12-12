@@ -602,7 +602,7 @@ class BuildEpubTests(unittest.TestCase):
                     manifest, spine = parse_opf(io.BytesIO(opf))
                     self.assertEqual(
                         {item[0] for item in manifest.values()},
-                        {href, "a-first.xhtml", "toc.ncx"},
+                        {href, "a-first.xhtml", "toc.ncx", "nav.xhtml"},
                     )
                     self.assertEqual([item["href"] for item in spine], [href, "a-first.xhtml"])
                     self.assertEqual(

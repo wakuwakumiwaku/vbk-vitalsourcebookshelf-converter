@@ -22,6 +22,7 @@ that every manifest item is resolvable inside the zip.
 """
 import hashlib
 import os
+import posixpath
 import sys
 import shutil
 import zipfile
@@ -36,6 +37,7 @@ from urllib.parse import quote, unquote, urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from opf_parser import book_metadata, package_path, package_relative_path, parse_opf
 from sanitize_xhtml import sanitize
+from merge_pdf import build_outline
 
 # --- configuration (adjust for your title) ---------------------------------
 OUT_ROOT = "/mnt/h/WSL/vitalsource/book_src"   # working dir from walk_spine.py
@@ -149,6 +151,56 @@ def make_package(opf_path, chapters):
     modified = ET.SubElement(metadata, "meta", property="dcterms:modified")
     modified.text = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return package
+
+
+def write_navigation(directory, spine, ncx_path, language):
+    """Build EPUB 3 navigation without replacing a publisher's own nav.xhtml."""
+    path = directory / "nav.xhtml"
+    suffix = 1
+    while path.exists():
+        path = directory / f"nav-{suffix}.xhtml"
+        suffix += 1
+
+    html = ET.Element("html", {
+        "xmlns": "http://www.w3.org/1999/xhtml", "xmlns:epub": "http://www.idpf.org/2007/ops",
+        "xml:lang": language,
+    })
+    ET.SubElement(ET.SubElement(html, "head"), "title").text = "Contents"
+    nav = ET.SubElement(ET.SubElement(html, "body"), "nav", {"epub:type": "toc"})
+    top = ET.SubElement(nav, "ol")
+    chapters = [package_relative_path(item["href"]).as_posix() for item in spine]
+    targets = set(chapters)
+    parents = []
+    for depth, label, href in build_outline(ncx_path):
+        while parents and parents[-1][0] >= depth:
+            parents.pop()
+        try:
+            ref = urlsplit(href)
+            rel = posixpath.normpath(unquote(ref.path, errors="strict"))
+        except ValueError:
+            continue
+        if ref.scheme or ref.netloc or rel not in targets:
+            continue
+        link = quote(rel, safe="/")
+        if ref.fragment:
+            link += "#" + quote(ref.fragment, safe="%")
+        # Keep valid descendants of skipped points under their nearest valid parent.
+        listing = top
+        if parents:
+            parent = parents[-1][1]
+            listing = parent.find("ol")
+            if listing is None:
+                listing = ET.SubElement(parent, "ol")
+        entry = ET.SubElement(listing, "li")
+        ET.SubElement(entry, "a", href=link).text = label or Path(rel).stem
+        parents.append((depth, entry))
+    if not len(top):
+        for rel in chapters:
+            entry = ET.SubElement(top, "li")
+            ET.SubElement(entry, "a", href=quote(rel, safe="/")).text = Path(rel).stem
+    ET.indent(html)
+    ET.ElementTree(html).write(path, encoding="utf-8", xml_declaration=True)
+    return path.name
 
 
 def main():
@@ -292,6 +344,11 @@ def main():
     ET.SubElement(items, "item", {
         "id": "ncx", "href": ncx_rel, "media-type": "application/x-dtbncx+xml",
     })
+    nav_rel = write_navigation(Path(build_oebps), spine, Path(OUT_ROOT) / "ncx.xml",
+                               package.attrib["xml:lang"])
+    ET.SubElement(items, "item", {
+        "id": "nav", "href": nav_rel, "media-type": "application/xhtml+xml", "properties": "nav",
+    })
     reading_order = ET.SubElement(package, "spine", toc="ncx")
     for item in spine:
         rel = package_relative_path(item["href"]).as_posix()
@@ -331,7 +388,7 @@ def main():
             missing = []
             # OPF-relative filenames live under OEBPS in the archive. Include
             # files generated after the shipped-file inventory as well.
-            for rel in [*shipped, ncx_rel, "content.opf"]:
+            for rel in [*shipped, ncx_rel, nav_rel, "content.opf"]:
                 if f"OEBPS/{rel}" not in names:
                     missing.append(rel)
             print("missing shipped files in zip:", len(missing))
