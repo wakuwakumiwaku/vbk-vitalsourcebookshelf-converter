@@ -108,6 +108,11 @@ Produces `Neuroanatomie_9._Auflage_Trepel_offline.epub` (or whatever you
 set as `EPUB_OUT`). Open it in any EPUB reader — Calibre, KOReader, Apple
 Books, Tolino, the VitalSource Bookshelf app itself, etc.
 
+Library metadata comes from the source OPF, including its primary identifier,
+creators, title, language, date and publisher. Missing titles and languages
+fall back to `Untitled` and `und`. Without a source identifier the builder
+uses a digest of the OPF and sanitized chapters, not a sample book's ISBN.
+
 Archive writing is staged beside the destination. Only a completed archive
 replaces the output, using an atomic rename after ZIP close and readback.
 Write, readback or replacement errors leave an existing EPUB untouched and

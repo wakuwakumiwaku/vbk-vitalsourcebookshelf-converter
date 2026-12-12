@@ -20,18 +20,21 @@ What it does
 Verification: reports entry count, mimetype placement/content, and checks
 that every manifest item is resolvable inside the zip.
 """
+import hashlib
 import os
 import sys
 import shutil
 import zipfile
 import argparse
 import tempfile
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from opf_parser import package_path, package_relative_path, parse_opf
+from opf_parser import book_metadata, package_path, package_relative_path, parse_opf
 from sanitize_xhtml import sanitize
 
 # --- configuration (adjust for your title) ---------------------------------
@@ -119,6 +122,33 @@ def output_uses_build(destination, build_root):
             # including when an external alias points to that redirect.
             pending.append(path.parent / path.readlink())
     return False
+
+
+def make_package(opf_path, chapters):
+    fields = book_metadata(opf_path)
+    fields.setdefault("title", ["Untitled"])
+    fields.setdefault("language", ["und"])
+    if "identifier" not in fields:
+        # Stable across rebuilds and relocations, even with a generic source OPF.
+        digest = hashlib.sha256(Path(opf_path).read_bytes())
+        for chapter in chapters:
+            digest.update(hashlib.sha256(Path(chapter).read_bytes()).digest())
+        fields["identifier"] = ["urn:sha256:" + digest.hexdigest()]
+
+    package = ET.Element("package", {
+        "xmlns": "http://www.idpf.org/2007/opf", "version": "3.0",
+        "unique-identifier": "bookid", "xml:lang": fields["language"][0],
+    })
+    metadata = ET.SubElement(package, "metadata", {"xmlns:dc": "http://purl.org/dc/elements/1.1/"})
+    for name, values in fields.items():
+        for index, value in enumerate(values):
+            entry = ET.SubElement(metadata, "dc:" + name)
+            if name == "identifier" and index == 0:
+                entry.set("id", "bookid")
+            entry.text = value
+    modified = ET.SubElement(metadata, "meta", property="dcterms:modified")
+    modified.text = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return package
 
 
 def main():
@@ -250,48 +280,25 @@ def main():
             return "application/json"
         return "application/octet-stream"
 
-    manifest_lines = []
+    package = make_package(Path(OUT_ROOT) / "opf.xml", xhtml_files)
+    items = ET.SubElement(package, "manifest")
+    ids = {}
     for i, rel in enumerate(shipped):
-        mid = f"id{i:04d}"
-        # Encode filesystem names as URI paths; quotes and XML delimiters are escaped too.
-        href = quote(rel, safe="/")
-        manifest_lines.append(
-            f'    <item id="{mid}" href="{href}" media-type="{media_type(rel)}"/>')
-
-    # spine: publisher order, only for items we have
-    spine_lines = []
-    for item in spine:
-        # find the manifest id for this file
-        rel = package_relative_path(item["href"]).as_posix()
-        if rel in shipped:
-            mid = f"id{shipped.index(rel):04d}"
-            spine_lines.append(f'    <itemref idref="{mid}"/>')
-
-    # ncx
+        ids[rel] = f"id{i:04d}"
+        ET.SubElement(items, "item", {
+            "id": ids[rel], "href": quote(rel, safe="/"), "media-type": media_type(rel),
+        })
     ncx_rel = "toc.ncx"
-    manifest_lines.append(f'    <item id="ncx" href="{ncx_rel}" media-type="application/x-dtbncx+xml"/>')
-
-    opf_out = f"""<?xml version="1.0" encoding="utf-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid" xml:lang="de">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:identifier id="bookid">urn:isbn:9783437057854</dc:identifier>
-    <dc:title>Neuroanatomie - Struktur und Funktion</dc:title>
-    <dc:creator>Martin Trepel</dc:creator>
-    <dc:language>de</dc:language>
-    <dc:publisher>Elsevier / Urban &amp; Fischer</dc:publisher>
-    <dc:date>2025</dc:date>
-    <meta property="dcterms:modified">2026-08-19T00:00:00Z</meta>
-  </metadata>
-  <manifest>
-{chr(10).join(manifest_lines)}
-  </manifest>
-  <spine toc="ncx">
-{chr(10).join(spine_lines)}
-  </spine>
-</package>
-"""
-    with open(os.path.join(BUILD, "OEBPS", "content.opf"), "w", encoding="utf-8") as f:
-        f.write(opf_out)
+    ET.SubElement(items, "item", {
+        "id": "ncx", "href": ncx_rel, "media-type": "application/x-dtbncx+xml",
+    })
+    reading_order = ET.SubElement(package, "spine", toc="ncx")
+    for item in spine:
+        rel = package_relative_path(item["href"]).as_posix()
+        ET.SubElement(reading_order, "itemref", idref=ids[rel])
+    ET.indent(package)
+    ET.ElementTree(package).write(Path(build_oebps) / "content.opf", encoding="utf-8",
+                                  xml_declaration=True)
 
     # 5. copy NCX (with navPoints) — keep as-is
     with open(os.path.join(OUT_ROOT, "ncx.xml"), encoding="utf-8") as source:
