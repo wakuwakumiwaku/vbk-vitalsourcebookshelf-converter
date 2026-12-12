@@ -20,14 +20,13 @@ What it does
 Verification: reports entry count, mimetype placement/content, and checks
 that every manifest item is resolvable inside the zip.
 """
-import re
 import os
 import sys
 import shutil
 import zipfile
 import argparse
 import tempfile
-from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -40,6 +39,20 @@ OUT_ROOT = "/mnt/h/WSL/vitalsource/book_src"   # working dir from walk_spine.py
 OEBPS = os.path.join(OUT_ROOT, "OEBPS")
 BUILD = "/tmp/epub_build"                      # staging dir
 EPUB_OUT = "/mnt/h/WSL/vitalsource/Neuroanatomie_9._Auflage_Trepel_offline.epub"
+
+
+class _AssetReferences(HTMLParser):
+    """Read actual attributes, ignoring comments, script text and data-* lookalikes."""
+
+    def __init__(self):
+        super().__init__()
+        self.refs = set()
+
+    def handle_starttag(self, tag, attrs):
+        for name, value in attrs:
+            if name in {"src", "href", "xlink:href", "poster"} and value:
+                self.refs.add(value)
+
 
 def collect_assets(xhtml_files, manifest):
     """Collect local XHTML references and mirrored static manifest resources.
@@ -61,33 +74,30 @@ def collect_assets(xhtml_files, manifest):
             if os.path.isfile(package_path(OEBPS, href)):
                 assets.add(os.path.join(OEBPS, package_relative_path(href)))
     chapter_sources = set()
-    pat = re.compile(r'(?:src|href)="([^"]+)"')
+    package = Path(OEBPS).resolve()
     for xf in xhtml_files:
-        # xf is in the BUILD tree; find the matching source in OEBPS
         rel = os.path.relpath(xf, os.path.join(BUILD, "OEBPS"))
         src_xf = os.path.join(OEBPS, rel)
         chapter_sources.add(os.path.normpath(src_xf))
-        if not os.path.exists(src_xf):
-            continue
-        try:
-            with open(src_xf, encoding="utf-8") as source:
-                html = source.read()
-        except Exception:
-            continue
-        base = os.path.dirname(src_xf)
-        for m in pat.finditer(html):
+        # Inspect the sanitized chapter we actually ship, not deleted reader markup.
+        parser = _AssetReferences()
+        parser.feed(Path(xf).read_text(encoding="utf-8"))
+        parser.close()
+        for value in parser.refs:
             try:
-                ref = urlsplit(unescape(m.group(1)))
+                ref = urlsplit(value)
+                path = unquote(ref.path, errors="strict")
             except ValueError:
                 continue
-            if ref.scheme or ref.netloc or not ref.path:
+            if (ref.scheme or ref.netloc or not path or os.path.isabs(path)
+                    or "\x00" in path or "\\" in path):
                 continue
-            path = unquote(ref.path)
-            if os.path.isabs(path):
-                continue
-            p = os.path.normpath(os.path.join(base, path))
-            if os.path.isfile(p) and os.path.commonpath([p, OEBPS]) == OEBPS:
-                assets.add(p)
+            candidate = os.path.normpath(os.path.join(os.path.dirname(src_xf), path))
+            # Keep the URI's relative name, but never copy through an escaping link.
+            if (Path(candidate).absolute().is_relative_to(Path(OEBPS).absolute())
+                    and Path(candidate).resolve().is_relative_to(package)
+                    and os.path.isfile(candidate)):
+                assets.add(candidate)
     # Chapter links must not copy raw captures over the sanitized spine files.
     return assets - chapter_sources
 

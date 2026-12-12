@@ -494,6 +494,50 @@ class BuildEpubTests(unittest.TestCase):
                 self.assertEqual(cleaned.findtext(".//p"), "Keep chapter text")
             self.assertIn("assets copied: 0\n", output)
 
+    def test_assets_follow_clean_markup_not_comments_or_removed_scripts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            assets = root / "source/OEBPS/assets"
+            assets.mkdir(parents=True)
+            keep = {"book.css", "fig & legend.png", "icon.svg", "cover.jpg"}
+            omit = {"comment.png", "reader.js", "unrelated.png"}
+            for name in keep | omit:
+                (assets / name).write_bytes(name.encode())
+            html = """<html><head><link href = '../assets/book.css' />
+                <script src="../assets/reader.js"></script></head><body>
+                <!-- <img src="../assets/comment.png"/> -->
+                <img SRC = '../assets/fig%20&amp;%20legend.png' data-src="../assets/unrelated.png"/>
+                <svg><use xlink:href='../assets/icon.svg#mark'/></svg>
+                <video poster='../assets/cover.jpg'></video></body></html>"""
+            target, _ = self._build_synthetic_epub(
+                root, [("text/a.xhtml", "text/a.xhtml")], {"text/a.xhtml": html}
+            )
+            with zipfile.ZipFile(target) as archive:
+                self.assertTrue({"OEBPS/assets/" + name for name in keep} <= set(archive.namelist()))
+                for name in keep:
+                    self.assertEqual(archive.read("OEBPS/assets/" + name), name.encode())
+                for name in omit:
+                    self.assertNotIn("OEBPS/assets/" + name, archive.namelist())
+
+    def test_asset_links_cannot_include_files_outside_the_capture(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            package = root / "source/OEBPS"
+            package.mkdir(parents=True)
+            private = root / "outside.png"
+            private.write_bytes(b"not a book resource")
+            (package / "image.png").symlink_to(private)
+            (package / "images").symlink_to(root, target_is_directory=True)
+            (package / "real.png").write_bytes(b"book image")
+            (package / "alias.png").symlink_to("real.png")
+            html = ('<html><body><img src="image.png"/><img src="images/outside.png"/>'
+                    '<img src="alias.png"/></body></html>')
+            target, _ = self._build_synthetic_epub(root, [("a.xhtml", "a.xhtml")], {"a.xhtml": html})
+            with zipfile.ZipFile(target) as archive:
+                self.assertNotIn("OEBPS/image.png", archive.namelist())
+                self.assertNotIn("OEBPS/images/outside.png", archive.namelist())
+                self.assertEqual(archive.read("OEBPS/alias.png"), b"book image")
+
     def test_ignores_nonlocal_and_pathless_asset_references(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
