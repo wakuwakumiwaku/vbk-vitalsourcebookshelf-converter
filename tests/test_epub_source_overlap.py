@@ -62,6 +62,43 @@ class EpubSourceOverlapTests(unittest.TestCase):
                 finally:
                     output.unlink(missing_ok=True)
 
+    def test_output_cannot_replace_captures_or_their_aliases(self):
+        for location in ("opf", "ncx", "chapter", "new-asset", "directory-link",
+                         "linked-metadata", "chapter-hardlink", "outward-link"):
+            with self.subTest(location=location), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source, oebps = self.fixture(root)
+                build = root / "build"
+                build.mkdir()
+                marker = build / "previous"
+                marker.write_bytes(b"previous build")
+                output = root / "book.epub"
+                if location == "directory-link":
+                    output.symlink_to(oebps, target_is_directory=True)
+                    output /= "chapter.xhtml"
+                elif location == "linked-metadata":
+                    (source / "opf.xml").rename(output)
+                    (source / "opf.xml").symlink_to(output)
+                elif location == "chapter-hardlink":
+                    output.hardlink_to(oebps / "chapter.xhtml")
+                elif location == "outward-link":
+                    (oebps / "book.epub").symlink_to(output)
+                    output = oebps / "book.epub"
+                else:
+                    output = {"opf": source / "opf.xml", "ncx": source / "ncx.xml",
+                              "chapter": oebps / "chapter.xhtml",
+                              "new-asset": oebps / "new.epub"}[location]
+                before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+                with (mock.patch.multiple(build_epub, OUT_ROOT=str(source), OEBPS=str(oebps),
+                                          BUILD=str(build)),
+                      mock.patch.object(sys, "argv", ["build_epub", "--out", str(output)]),
+                      redirect_stdout(io.StringIO()),
+                      self.assertRaisesRegex(ValueError, "output.*source")):
+                    build_epub.main()
+                self.assertEqual({p: p.read_bytes() for p in root.rglob("*") if p.is_file()}, before)
+                if location == "outward-link":
+                    self.assertTrue(output.is_symlink())
+
     def test_disjoint_build_preserves_sources_and_produces_epub(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

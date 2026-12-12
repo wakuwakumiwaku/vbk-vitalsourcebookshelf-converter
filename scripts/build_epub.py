@@ -130,6 +130,16 @@ def main():
     ):
         raise ValueError("EPUB build directory must not overlap the source files.")
 
+    # A publication can also destroy inputs without any staging overlap. Check
+    # the directory entry being replaced as well as its final symlink target.
+    output_entry = destination.parent.resolve() / destination.name
+    if output_uses_build(destination, source_oebps) or any(
+        output_entry == source.parent.resolve() / source.name
+        or destination.resolve() == source.resolve()
+        for source in source_inputs
+    ):
+        raise ValueError("EPUB output must not overlap the source files.")
+
     # A partial capture must not become a successful-looking, truncated EPUB.
     # Admit every source before clearing the previous build tree.
     manifest, spine = parse_opf(os.path.join(OUT_ROOT, "opf.xml"))
@@ -137,6 +147,12 @@ def main():
     missing = [item["href"] for item, source in captures if not os.path.isfile(source)]
     if missing:
         raise FileNotFoundError("Missing captured spine files:\n  " + "\n  ".join(missing))
+
+    captured_files = source_inputs[1:] + [Path(path) for _, path in captures]
+    if destination.exists() and any(
+        source.exists() and destination.samefile(source) for source in captured_files
+    ):
+        raise ValueError("EPUB output must not alias a source file.")
 
     shutil.rmtree(BUILD, ignore_errors=True)
     os.makedirs(os.path.join(BUILD, "META-INF"), exist_ok=True)
